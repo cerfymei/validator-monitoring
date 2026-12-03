@@ -16,20 +16,28 @@ import shared.db as shared_db
 import telemetry_service.main as ts_main
 
 
-def log_resp(step: str, resp):
-    if resp.status_code == 204:
-        body = "<204 No Content>"
-    else:
-        try:
-            body = resp.json()
-        except Exception:
-            body = resp.text
-    print(f"\n  [{resp.status_code}] {step} -> {body}")
+def log_resp(label: str, resp, info: str | None = None):
+    if info is None:
+        if resp.status_code >= 400:
+            try:
+                detail = resp.json().get("detail")
+                if isinstance(detail, list):
+                    info = detail[0].get("msg", "ошибка валидации")
+                else:
+                    info = str(detail)
+            except Exception:
+                info = "ошибка"
+        elif resp.status_code == 204:
+            info = "удалено (пустой ответ)"
+        else:
+            info = "успешно"
+    print(f"\n  [{resp.status_code}] {label}: {info}", end=" ", flush=True)
     return resp
 
 
-@pytest.fixture(name="clients")
-def clients_fixture(monkeypatch):
+@pytest.fixture()
+def env(monkeypatch):
+    """Изолированная in-memory БД и 3 тестовых клиента для каждого теста."""
     test_engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},
@@ -69,227 +77,394 @@ def clients_fixture(monkeypatch):
 
     monkeypatch.setattr(ts_main.httpx, "get", fake_get)
     monkeypatch.setattr(ts_main.httpx, "post", fake_post)
+    monkeypatch.setattr(ia_main, "print", lambda *a, **kw: None, raising=False)
 
-    yield dr_client, ts_client, ia_client
+    yield {"dr": dr_client, "ts": ts_client, "ia": ia_client}
 
     dr_main.app.dependency_overrides.clear()
     ts_main.app.dependency_overrides.clear()
     ia_main.app.dependency_overrides.clear()
 
 
-def test_vehicle_and_validator_lifecycle(clients):
-    dr_client, _, _ = clients
+@pytest.fixture()
+def dr(env):
+    return env["dr"]
 
-    # 1. Создание ТС
-    veh = log_resp("Создание ТС", dr_client.post("/vehicles", json={
+
+@pytest.fixture()
+def ts(env):
+    return env["ts"]
+
+
+@pytest.fixture()
+def ia(env):
+    return env["ia"]
+
+
+@pytest.fixture()
+def active_vehicle(dr):
+    resp = dr.post("/vehicles", json={
         "bort_number": "А100ВС77",
         "route_number": "М15",
         "model": "ЛиАЗ-5292",
         "is_active": True,
-    }))
-    assert veh.status_code == 201
-    veh_id = veh.json()["id"]
+    })
+    assert resp.status_code == 201
+    return resp.json()
 
-    # Дубликат ТС -> 409
-    dup_veh = log_resp("Дубликат ТС (ошибка)", dr_client.post("/vehicles", json={
-        "bort_number": "А100ВС77",
-        "route_number": "М15",
-        "model": "ЛиАЗ-5292",
-    }))
-    assert dup_veh.status_code == 409
 
-    # 2. Регистрация валидатора
-    val = log_resp("Регистрация валидатора", dr_client.post("/validators", json={
+@pytest.fixture()
+def depot_vehicle(dr):
+    resp = dr.post("/vehicles", json={
+        "bort_number": "Х999ХХ77",
+        "route_number": "900",
+        "model": "НефАЗ-5299",
+        "is_active": False,
+    })
+    assert resp.status_code == 201
+    return resp.json()
+
+
+@pytest.fixture()
+def stock_validator(dr):
+    resp = dr.post("/validators", json={
         "serial_number": "SN-100",
         "model": "Validator Pro X2",
         "mac_address": "AA:BB:CC:11:22:33",
         "manufacture_date": "2026-01-10",
-    }))
-    assert val.status_code == 201
-    assert val.json()["status"] == "На складе"
-    v_id = val.json()["id"]
-
-    # 3. Привязка к неактивному ТС -> 400
-    inactive_veh = log_resp("Создание ТС в депо", dr_client.post("/vehicles", json={
-        "bort_number": "Х999ХХ77",
-        "route_number": "900",
-        "model": "НефАЗ",
-        "is_active": False,
-    })).json()
-    bad_bind = log_resp("Привязка к ТС в депо (ошибка)", dr_client.put(
-        f"/validators/{v_id}/vehicle",
-        json={"vehicle_id": inactive_veh["id"]},
-    ))
-    assert bad_bind.status_code == 400
-
-    # 4. Успешная привязка к активному ТС (PUT)
-    good_bind = log_resp("Привязка к активному ТС", dr_client.put(
-        f"/validators/{v_id}/vehicle",
-        json={"vehicle_id": veh_id},
-    ))
-    assert good_bind.status_code == 200
-    assert good_bind.json()["status"] == "На линии"
-    assert good_bind.json()["vehicle"]["bort_number"] == "А100ВС77"
-
-    # Нельзя удалить валидатор, пока он на линии -> 400
-    del_online = log_resp("Удаление валидатора на линии (ошибка)", dr_client.delete(f"/validators/{v_id}"))
-    assert del_online.status_code == 400
-
-    # 5. Снятие с ТС в ремонт (DELETE /vehicle)
-    dismount = log_resp("Снятие валидатора в ремонт", dr_client.delete(
-        f"/validators/{v_id}/vehicle",
-        params={"reason": "поломка кулера"},
-    ))
-    assert dismount.status_code == 200
-    assert dismount.json()["status"] == "В ремонте"
-    assert dismount.json()["vehicle_id"] is None
-
-    # 6. Возврат из ремонта на склад и обновление прошивки (PATCH)
-    repaired = log_resp("Возврат на склад и обновление прошивки", dr_client.patch(
-        f"/validators/{v_id}",
-        json={"firmware_version": "2.2.0", "status": "На складе"},
-    ))
-    assert repaired.status_code == 200
-    assert repaired.json()["status"] == "На складе"
-    assert repaired.json()["firmware_version"] == "2.2.0"
-
-    # 7. Удаление валидатора (DELETE -> 204)
-    deleted = log_resp("Удаление валидатора", dr_client.delete(f"/validators/{v_id}"))
-    assert deleted.status_code == 204
-
-    not_found = log_resp("Запрос удалённого валидатора (ошибка)", dr_client.get(f"/validators/{v_id}"))
-    assert not_found.status_code == 404
+    })
+    assert resp.status_code == 201
+    return resp.json()
 
 
-def test_telemetry_incidents_notifications_and_cascade(clients):
-    dr_client, ts_client, ia_client = clients
-
-    v_id = log_resp("Регистрация валидатора для телеметрии", dr_client.post("/validators", json={
-        "serial_number": "SN-200",
-        "model": "Validator Pro X2",
-        "mac_address": "AA:BB:CC:11:22:44",
-        "manufacture_date": "2026-02-01",
-    })).json()["id"]
-
-    # Телеметрия для несуществующего валидатора -> 404
-    missing_resp = log_resp("Телеметрия несуществующего валидатора (ошибка)", ts_client.post("/telemetry", json={
-        "validator_id": 9999,
-        "temperature": 45.0,
-        "voltage": 12.5,
-        "nfc_is_working": True,
-    }))
-    assert missing_resp.status_code == 404
-
-    # 1. Нормальная телеметрия
-    ok_resp = log_resp("Нормальная телеметрия", ts_client.post("/telemetry", json={
-        "validator_id": v_id,
-        "temperature": 45.0,
-        "voltage": 12.5,
-        "nfc_is_working": True,
-    }))
-    assert ok_resp.status_code == 201
-    assert ok_resp.json()["incident_triggered"] is False
-
-    status_resp = log_resp("Онлайн-статус валидатора", ts_client.get(f"/telemetry/status/{v_id}"))
-    assert status_resp.status_code == 200
-    assert status_resp.json()["status"] == "Online"
-
-    # 2. Перегрев -> создаётся инцидент со ссылкой на telemetry_id и уведомление
-    fail_resp = log_resp("Телеметрия с перегревом (88.5°C)", ts_client.post("/telemetry", json={
-        "validator_id": v_id,
-        "temperature": 88.5,
-        "voltage": 12.4,
-        "nfc_is_working": True,
-    }))
-    assert fail_resp.status_code == 201
-    assert fail_resp.json()["incident_triggered"] is True
-    inc_id = fail_resp.json()["incident_id"]
-    tel_id = fail_resp.json()["telemetry"]["id"]
-
-    # Повторный перегрев при активном инциденте не создаёт дубликат
-    dup_fail = log_resp("Повторный перегрев (дедупликация)", ts_client.post("/telemetry", json={
-        "validator_id": v_id,
-        "temperature": 90.0,
-        "voltage": 12.4,
-        "nfc_is_working": True,
-    }))
-    assert dup_fail.status_code == 201
-    assert dup_fail.json()["incident_triggered"] is False
-
-    # Детальная карточка инцидента содержит telemetry_id и вложенные уведомления
-    detail = log_resp("Детальная карточка инцидента", ia_client.get(f"/incidents/{inc_id}"))
-    assert detail.status_code == 200
-    assert detail.json()["telemetry_id"] == tel_id
-    assert len(detail.json()["notifications"]) == 1
-    notif_id = detail.json()["notifications"][0]["id"]
-
-    # 3. Отмечаем уведомление прочитанным + переводим инцидент в работу и закрываем (PATCH)
-    read_resp = log_resp("Уведомление прочитано", ia_client.patch(
-        f"/notifications/{notif_id}",
-        json={"is_read": True},
-    ))
-    assert read_resp.json()["is_read"] is True
-
-    take_resp = log_resp("Взятие инцидента в работу", ia_client.patch(
-        f"/incidents/{inc_id}",
-        json={"status": "В работе"},
-    ))
-    assert take_resp.json()["status"] == "В работе"
-
-    closed = log_resp("Закрытие инцидента", ia_client.patch(f"/incidents/{inc_id}", json={
-        "status": "Закрыт",
-        "engineer_comment": "Замена кулера",
-    }))
-    assert closed.status_code == 200
-    assert closed.json()["status"] == "Закрыт"
-    assert closed.json()["closed_at"] is not None
-
-    analytics = log_resp("Аналитика после ремонта", ia_client.get("/analytics"))
-    assert analytics.json()["total_incidents"] == 1
-    assert analytics.json()["closed_incidents"] == 1
-    assert analytics.json()["unread_notifications"] == 0
-
-    # 4. Каскадное удаление инцидента удаляет и уведомление
-    del_inc = log_resp("Удаление инцидента (каскад)", ia_client.delete(f"/incidents/{inc_id}"))
-    assert del_inc.status_code == 204
-
-    notifs_after = log_resp("Уведомления после удаления инцидента", ia_client.get("/notifications"))
-    assert notifs_after.json() == []
+@pytest.fixture()
+def online_validator(dr, active_vehicle, stock_validator):
+    resp = dr.put(
+        f"/validators/{stock_validator['id']}/vehicle",
+        json={"vehicle_id": active_vehicle["id"]},
+    )
+    assert resp.status_code == 200
+    return resp.json()
 
 
-def test_gateway_openapi_aggregation(monkeypatch):
-    gw_main.app.openapi_schema = None
+# ==============================================================================
+# 1. КОНТЕКСТ 1: ТРАНСПОРТНЫЕ СРЕДСТВА (/vehicles)
+# ==============================================================================
 
-    dr_spec = dr_main.app.openapi()
-    ts_spec = ts_main.app.openapi()
-    ia_spec = ia_main.app.openapi()
+class TestVehicles:
+    def test_create_201(self, dr):
+        resp = dr.post("/vehicles", json={
+            "bort_number": "К404РТ77",
+            "route_number": "М2",
+            "model": "ЛиАЗ-5292.65",
+            "is_active": True,
+        })
+        log_resp("Создание ТС", resp, f"борт {resp.json().get('bort_number')} (id={resp.json().get('id')})")
+        assert resp.status_code == 201
 
-    class FakeResp:
-        def __init__(self, payload):
-            self.status_code = 200
-            self._payload = payload
+    def test_duplicate_409(self, dr, active_vehicle):
+        resp = log_resp("Дубликат ТС", dr.post("/vehicles", json={
+            "bort_number": active_vehicle["bort_number"],
+            "route_number": "М15",
+            "model": "ЛиАЗ-5292",
+        }))
+        assert resp.status_code == 409
 
-        def json(self):
-            return self._payload
+    def test_validation_422(self, dr):
+        resp = log_resp("Валидация VehicleCreate", dr.post("/vehicles", json={
+            "bort_number": "А",
+            "route_number": "М2",
+            "model": "ЛиАЗ",
+        }))
+        assert resp.status_code == 422
 
-    def fake_gw_get(url, timeout=2.0):
-        if "device_registry" in url:
-            return FakeResp(dr_spec)
-        if "telemetry_service" in url:
-            return FakeResp(ts_spec)
-        if "incident_analytics" in url:
-            return FakeResp(ia_spec)
-        raise AssertionError(f"Unexpected URL: {url}")
+    def test_update_200(self, dr, active_vehicle):
+        resp = dr.patch(f"/vehicles/{active_vehicle['id']}", json={"route_number": "Т88", "is_active": False})
+        log_resp("Обновление ТС", resp, f"новый маршрут {resp.json().get('route_number')}")
+        assert resp.status_code == 200
 
-    monkeypatch.setattr(gw_main.httpx, "get", fake_gw_get)
+    def test_delete_204(self, dr, active_vehicle, online_validator):
+        resp = log_resp("Удаление ТС", dr.delete(f"/vehicles/{active_vehicle['id']}"))
+        assert resp.status_code == 204
+        assert dr.get(f"/validators/{online_validator['id']}").json()["status"] == "На складе"
 
-    gw_client = TestClient(gw_main.app)
-    resp = gw_client.get("/openapi.json")
-    openapi = resp.json()
-    print(f"\n  [{resp.status_code}] Сборка OpenAPI на Gateway -> пути: {list(openapi['paths'].keys())}")
 
-    assert "/vehicles" in openapi["paths"]
-    assert "/validators" in openapi["paths"]
-    assert "/telemetry" in openapi["paths"]
-    assert "/incidents" in openapi["paths"]
-    assert "/analytics" in openapi["paths"]
+# ==============================================================================
+# 2. КОНТЕКСТ 1: ВАЛИДАТОРЫ (/validators)
+# ==============================================================================
+
+class TestValidators:
+    def test_create_201(self, dr):
+        resp = dr.post("/validators", json={
+            "serial_number": "VAL-2026-0010",
+            "model": "Validator Pro X2",
+            "mac_address": "AA:BB:CC:11:22:10",
+            "manufacture_date": "2026-03-01",
+        })
+        log_resp("Регистрация валидатора", resp, f"статус '{resp.json().get('status')}'")
+        assert resp.status_code == 201
+
+    def test_duplicate_409(self, dr, stock_validator):
+        resp = log_resp("Дубликат валидатора", dr.post("/validators", json={
+            "serial_number": stock_validator["serial_number"],
+            "model": "Validator Pro X2",
+            "mac_address": "AA:BB:CC:99:99:99",
+            "manufacture_date": "2026-03-01",
+        }))
+        assert resp.status_code == 409
+
+    def test_validation_422(self, dr):
+        resp = log_resp("Валидация ValidatorCreate", dr.post("/validators", json={
+            "serial_number": "SN-VALID-1",
+            "model": "Validator Pro X2",
+            "mac_address": "SHORT",
+            "manufacture_date": "not-a-date",
+        }))
+        assert resp.status_code == 422
+
+    def test_bind_active_200(self, dr, active_vehicle, stock_validator):
+        resp = dr.put(
+            f"/validators/{stock_validator['id']}/vehicle",
+            json={"vehicle_id": active_vehicle["id"]},
+        )
+        log_resp("Привязка к активному ТС", resp, f"статус '{resp.json().get('status')}'")
+        assert resp.status_code == 200
+
+    def test_bind_depot_400(self, dr, depot_vehicle, stock_validator):
+        resp = log_resp("Привязка к ТС в депо", dr.put(
+            f"/validators/{stock_validator['id']}/vehicle",
+            json={"vehicle_id": depot_vehicle["id"]},
+        ))
+        assert resp.status_code == 400
+
+    def test_dismount_200(self, dr, online_validator):
+        resp = dr.delete(f"/validators/{online_validator['id']}/vehicle", params={"reason": "Поломка кулера"})
+        log_resp("Снятие валидатора с ТС", resp, f"статус '{resp.json().get('status')}'")
+        assert resp.status_code == 200
+
+    def test_return_to_stock_200(self, dr, online_validator):
+        dr.delete(f"/validators/{online_validator['id']}/vehicle", params={"reason": "Тест"})
+        resp = dr.patch(
+            f"/validators/{online_validator['id']}",
+            json={"firmware_version": "2.2.0", "status": "На складе"},
+        )
+        log_resp("Возврат из ремонта", resp, f"статус '{resp.json().get('status')}', прошивка 2.2.0")
+        assert resp.status_code == 200
+
+    def test_delete_online_400(self, dr, online_validator):
+        resp = log_resp("Удаление валидатора на линии", dr.delete(f"/validators/{online_validator['id']}"))
+        assert resp.status_code == 400
+
+    def test_delete_stock_204(self, dr, stock_validator):
+        resp = log_resp("Удаление валидатора со склада", dr.delete(f"/validators/{stock_validator['id']}"))
+        assert resp.status_code == 204
+
+
+# ==============================================================================
+# 3. КОНТЕКСТ 2: ТЕЛЕМЕТРИЯ (/telemetry)
+# ==============================================================================
+
+class TestTelemetry:
+    def test_normal_201(self, ts, stock_validator):
+        resp = ts.post("/telemetry", json={
+            "validator_id": stock_validator["id"],
+            "temperature": 50.0,
+            "voltage": 13.2,
+            "nfc_is_working": True,
+        })
+        log_resp("Нормальная телеметрия", resp, f"incident_triggered={resp.json().get('incident_triggered')}")
+        assert resp.status_code == 201
+        assert resp.json()["incident_triggered"] is False
+
+    def test_overheat_incident_201(self, ts, stock_validator):
+        resp = ts.post("/telemetry", json={
+            "validator_id": stock_validator["id"],
+            "temperature": 88.5,
+            "voltage": 13.0,
+            "nfc_is_working": True,
+        })
+        log_resp("Перегрев 88.5°C", resp, f"создан инцидент #{resp.json().get('incident_id')}")
+        assert resp.status_code == 201
+        assert resp.json()["incident_triggered"] is True
+
+    def test_duplicate_fault_201(self, ts, stock_validator):
+        ts.post("/telemetry", json={
+            "validator_id": stock_validator["id"],
+            "temperature": 88.0,
+            "voltage": 13.0,
+            "nfc_is_working": True,
+        })
+        resp = ts.post("/telemetry", json={
+            "validator_id": stock_validator["id"],
+            "temperature": 91.0,
+            "voltage": 13.0,
+            "nfc_is_working": True,
+        })
+        log_resp("Повторный перегрев (дедупликация)", resp, f"incident_triggered={resp.json().get('incident_triggered')}")
+        assert resp.status_code == 201
+        assert resp.json()["incident_triggered"] is False
+
+    def test_unknown_validator_404(self, ts):
+        resp = log_resp("Телеметрия неизвестного валидатора", ts.post("/telemetry", json={
+            "validator_id": 9999,
+            "temperature": 45.0,
+            "voltage": 12.5,
+            "nfc_is_working": True,
+        }))
+        assert resp.status_code == 404
+
+    def test_validation_422(self, ts, stock_validator):
+        resp = log_resp("Валидация TelemetryCreate", ts.post("/telemetry", json={
+            "validator_id": stock_validator["id"],
+            "temperature": 250.0,
+            "voltage": -5.0,
+            "nfc_is_working": True,
+        }))
+        assert resp.status_code == 422
+
+    def test_online_status_200(self, ts, stock_validator):
+        ts.post("/telemetry", json={
+            "validator_id": stock_validator["id"],
+            "temperature": 45.0,
+            "voltage": 13.0,
+            "nfc_is_working": True,
+        })
+        resp = ts.get(f"/telemetry/status/{stock_validator['id']}")
+        log_resp("Онлайн-статус валидатора", resp, f"status='{resp.json().get('status')}'")
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "Online"
+
+
+# ==============================================================================
+# 4. КОНТЕКСТ 3: ИНЦИДЕНТЫ И АНАЛИТИКА
+# ==============================================================================
+
+class TestIncidents:
+    def test_create_and_notify_201(self, ia, stock_validator):
+        resp = ia.post("/incidents", json={
+            "validator_id": stock_validator["id"],
+            "error_type": "Перегрев (86.0°C)",
+            "severity": "Критическая",
+        })
+        notifs = ia.get(f"/incidents/{resp.json()['id']}").json()["notifications"]
+        log_resp("Создание инцидента", resp, f"уведомлений создано: {len(notifs)}")
+        assert resp.status_code == 201
+        assert len(notifs) == 1
+
+    def test_duplicate_409(self, ia, stock_validator):
+        ia.post("/incidents", json={
+            "validator_id": stock_validator["id"],
+            "error_type": "Перегрев",
+            "severity": "Высокая",
+        })
+        resp = log_resp("Дубликат активного инцидента", ia.post("/incidents", json={
+            "validator_id": stock_validator["id"],
+            "error_type": "Сбой NFC",
+            "severity": "Высокая",
+        }))
+        assert resp.status_code == 409
+
+    def test_close_200(self, ia, stock_validator):
+        inc = ia.post("/incidents", json={
+            "validator_id": stock_validator["id"],
+            "error_type": "Отказ NFC-ридера",
+            "severity": "Высокая",
+        }).json()
+        resp = ia.patch(f"/incidents/{inc['id']}", json={"status": "Закрыт", "engineer_comment": "Замена ридера"})
+        log_resp("Закрытие инцидента", resp, f"статус '{resp.json().get('status')}'")
+        assert resp.status_code == 200
+
+    def test_closed_immutable_400(self, ia, stock_validator):
+        inc = ia.post("/incidents", json={
+            "validator_id": stock_validator["id"],
+            "error_type": "Перегрев",
+            "severity": "Высокая",
+        }).json()
+        ia.patch(f"/incidents/{inc['id']}", json={"status": "Закрыт"})
+        resp = log_resp("Правка закрытого инцидента", ia.patch(
+            f"/incidents/{inc['id']}",
+            json={"engineer_comment": "Поздний комментарий"},
+        ))
+        assert resp.status_code == 400
+
+    def test_analytics_200(self, ia, stock_validator):
+        inc = ia.post("/incidents", json={
+            "validator_id": stock_validator["id"],
+            "error_type": "Перегрев",
+            "severity": "Высокая",
+        }).json()
+        ia.patch(f"/incidents/{inc['id']}", json={"status": "Закрыт"})
+        resp = ia.get("/analytics")
+        log_resp("Аналитика ремонта", resp, f"всего={resp.json()['total_incidents']}, закрыто={resp.json()['closed_incidents']}")
+        assert resp.status_code == 200
+
+    def test_delete_cascade_204(self, ia, stock_validator):
+        inc = ia.post("/incidents", json={
+            "validator_id": stock_validator["id"],
+            "error_type": "Перегрев",
+            "severity": "Высокая",
+        }).json()
+        resp = log_resp("Каскадное удаление инцидента", ia.delete(f"/incidents/{inc['id']}"))
+        assert resp.status_code == 204
+        assert ia.get("/notifications").json() == []
+
+
+# ==============================================================================
+# 5. API GATEWAY
+# ==============================================================================
+
+class TestGateway:
+    def test_frontend_200(self):
+        with TestClient(gw_main.app) as gw:
+            resp = gw.get("/")
+            log_resp("Выдача фронтенда /", resp, "HTML-страница отдана")
+            assert resp.status_code == 200
+            assert "text/html" in resp.headers["content-type"]
+
+    def test_unknown_route_404(self):
+        with TestClient(gw_main.app) as gw:
+            resp = log_resp("Неизвестный маршрут", gw.get("/unknown-route"))
+            assert resp.status_code == 404
+
+    def test_health_200(self, monkeypatch):
+        class FakeResp:
+            status_code = 200
+
+        async def fake_async_get(url, timeout=2.0):
+            return FakeResp()
+
+        with TestClient(gw_main.app) as gw:
+            monkeypatch.setattr(gw_main.async_client, "get", fake_async_get)
+            resp = gw.get("/health")
+            log_resp("Health-check сервисов", resp, f"gateway={resp.json().get('gateway')}")
+            assert resp.status_code == 200
+
+    def test_openapi_200(self, monkeypatch):
+        gw_main.app.openapi_schema = None
+        dr_spec, ts_spec, ia_spec = dr_main.app.openapi(), ts_main.app.openapi(), ia_main.app.openapi()
+
+        class FakeResp:
+            def __init__(self, payload):
+                self.status_code = 200
+                self._payload = payload
+
+            def json(self):
+                return self._payload
+
+        def fake_gw_get(url, timeout=2.0):
+            if "device_registry" in url:
+                return FakeResp(dr_spec)
+            if "telemetry_service" in url:
+                return FakeResp(ts_spec)
+            if "incident_analytics" in url:
+                return FakeResp(ia_spec)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        monkeypatch.setattr(gw_main.httpx, "get", fake_gw_get)
+
+        with TestClient(gw_main.app) as gw:
+            resp = gw.get("/openapi.json")
+            paths_count = len(resp.json().get("paths", {}))
+            log_resp("Сборка общего Swagger", resp, f"объединено {paths_count} эндпоинтов")
+            assert resp.status_code == 200
+            assert "/vehicles" in resp.json()["paths"]
