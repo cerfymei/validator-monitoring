@@ -1,12 +1,12 @@
 import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 import httpx
 from fastapi import FastAPI, Request, Response
-from fastapi.responses import JSONResponse
-from pathlib import Path
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import JSONResponse
+from fastapi.templating import Jinja2Templates
 
 DEVICE_SERVICE_URL = os.getenv("DEVICE_SERVICE_URL", "http://device_registry:8000")
 TELEMETRY_SERVICE_URL = os.getenv("TELEMETRY_SERVICE_URL", "http://telemetry_service:8000")
@@ -58,12 +58,21 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-FRONTEND_INDEX = Path(__file__).resolve().parent.parent / "frontend" / "index.html"
+FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
+templates = Jinja2Templates(directory=FRONTEND_DIR)
 
 
 @app.get("/", include_in_schema=False)
-async def serve_frontend():
-    return FileResponse(FRONTEND_INDEX)
+async def serve_frontend(request: Request):
+    return templates.TemplateResponse(
+        request=request,
+        name="index.html",
+        context={
+            "app_title": "Мониторинг валидаторов",
+            "adminer_url": os.getenv("ADMINER_URL", "http://localhost:8080"),
+        },
+    )
+
 
 def resolve_upstream(path: str) -> str | None:
     clean = "/" + path.lstrip("/")
